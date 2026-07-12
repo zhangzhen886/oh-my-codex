@@ -6,13 +6,17 @@ import { join } from 'node:path';
 import {
   collectInheritableTeamWorkerArgs,
   isLowComplexityAgentType,
+  parseTeamWorkerLaunchArgs,
   resolveAgentDefaultModel,
   resolveAgentReasoningEffort,
   resolveTeamWorkerLaunchArgs,
   resolveTeamWorkerLaunchDiagnostics,
+  serializeTeamWorkerLaunchArgs,
+  splitWorkerLaunchArgs,
   TEAM_LOW_COMPLEXITY_DEFAULT_MODEL,
   resolveTeamLowComplexityDefaultModel,
 } from '../model-contract.js';
+
 
 function expectedLowComplexityModel(): string {
   return resolveTeamLowComplexityDefaultModel();
@@ -76,6 +80,61 @@ describe('team model contract', () => {
         'gpt-5.6-sol',
       ]),
       ['-c', 'model_provider="cheapRouter"', '--model', 'gpt-5.6-sol'],
+    );
+  });
+
+  it('ignores leader direct policy selectors while retaining approved inheritable overrides', () => {
+    assert.deepEqual(
+      collectInheritableTeamWorkerArgs([
+        '--ask-for-approval',
+        'on-request',
+        '--sandbox=workspace-write',
+        '--madmax',
+        '-c',
+        'model_provider="leaderRouter"',
+        '-c',
+        'model_reasoning_effort="high"',
+        '--model=leader-model',
+      ]),
+      [
+        '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'model_provider="leaderRouter"',
+        '-c',
+        'model_reasoning_effort="high"',
+        '--model',
+        'leader-model',
+      ],
+    );
+  });
+
+  it('does not validate malformed or positional leader direct policy tokens while collecting overrides', () => {
+    assert.deepEqual(
+      collectInheritableTeamWorkerArgs([
+        '--ask-for-approval',
+        '--sandbox=',
+        '-a=',
+        '-s',
+        'leader-only-positional-token',
+        '-a',
+        'another-positional-token',
+        '--model',
+        'leader-model',
+        '-c',
+        'model_reasoning_effort="high"',
+        '-c',
+        'model_provider="leaderRouter"',
+        '--madmax',
+      ]),
+      [
+        '--dangerously-bypass-approvals-and-sandbox',
+        '-c',
+        'model_provider="leaderRouter"',
+        '-c',
+        'model_reasoning_effort="high"',
+        '--model',
+        'leader-model',
+      ],
     );
   });
 
@@ -388,5 +447,135 @@ describe('resolveTeamWorkerLaunchArgs - teammate reasoning allocation', () => {
     });
     const joined = result.join(' ');
     assert.ok(!joined.includes('model_reasoning_effort'), `Expected no reasoning in: ${joined}`);
+  });
+});
+
+describe('explicit team worker policy contract', () => {
+  it('tokenizes quote-aware launch args and reversibly serializes empty and literal tokens', () => {
+    const tokens = [
+      '',
+      'two words',
+      'ab cdef',
+      'single\\backslash',
+      '"double"',
+      '$VAR',
+      '${value}',
+      '$(command)',
+      '`command`',
+      '*?[glob]',
+      '~;|>redirect',
+      '',
+    ];
+    assert.deepEqual(
+      splitWorkerLaunchArgs(`'' "two words" ab" cd"ef 'single\\backslash' "\\\"double\\\"" $VAR \${value} \$(command) \`command\` *?[glob] ~;|>redirect ""`),
+      tokens,
+    );
+    assert.deepEqual(splitWorkerLaunchArgs(serializeTeamWorkerLaunchArgs(tokens)), tokens);
+  });
+
+  it('rejects malformed quote and escape sequences from OMX_TEAM_WORKER_LAUNCH_ARGS', () => {
+    for (const raw of ["'unterminated", '"unterminated', 'trailing\\', '"trailing\\']) {
+      assert.throws(
+        () => splitWorkerLaunchArgs(raw),
+        /Invalid OMX_TEAM_WORKER_LAUNCH_ARGS: (unterminated quote|malformed escape sequence)/,
+      );
+    }
+  });
+
+  it('normalizes every long and short direct policy split and equals form', () => {
+    const cases: Array<{ raw: string; expected: string[] }> = [
+      { raw: '--ask-for-approval on-request', expected: ['--ask-for-approval', 'on-request'] },
+      { raw: '--ask-for-approval=on-request', expected: ['--ask-for-approval', 'on-request'] },
+      { raw: '-a on-request', expected: ['--ask-for-approval', 'on-request'] },
+      { raw: '-a=on-request', expected: ['--ask-for-approval', 'on-request'] },
+      { raw: '--sandbox workspace-write', expected: ['--sandbox', 'workspace-write'] },
+      { raw: '--sandbox=workspace-write', expected: ['--sandbox', 'workspace-write'] },
+      { raw: '-s workspace-write', expected: ['--sandbox', 'workspace-write'] },
+      { raw: '-s=workspace-write', expected: ['--sandbox', 'workspace-write'] },
+    ];
+    for (const { raw, expected } of cases) {
+      assert.deepEqual(resolveTeamWorkerLaunchArgs({ existingRaw: raw }), expected, raw);
+    }
+  });
+
+  it('leaves config-based approval and sandbox settings as non-authoritative passthrough', () => {
+    assert.deepEqual(
+      resolveTeamWorkerLaunchArgs({
+        existingRaw: '-c approval_policy="on-request" -c sandbox_mode="workspace-write"',
+      }),
+      ['-c', 'approval_policy=on-request', '-c', 'sandbox_mode=workspace-write'],
+    );
+    assert.equal(
+      parseTeamWorkerLaunchArgs(['-c', 'approval_policy=on-request', '-c', 'sandbox_mode=workspace-write']).policyKind,
+      'none',
+    );
+  });
+
+  it('rejects missing, empty, and option-shaped direct policy values', () => {
+    for (const raw of [
+      '--ask-for-approval', '--sandbox', '-a', '-s',
+      '--ask-for-approval=', '--sandbox=', '-a=', '-s=',
+      '--ask-for-approval --model', '--sandbox=-not-a-value',
+    ]) {
+      assert.throws(
+        () => resolveTeamWorkerLaunchArgs({ existingRaw: raw }),
+        /Invalid OMX_TEAM_WORKER_LAUNCH_ARGS: missing value for (--ask-for-approval|--sandbox)/,
+        raw,
+      );
+    }
+  });
+
+  it('collapses only exact direct policy duplicates and rejects lexically different values', () => {
+    assert.deepEqual(
+      resolveTeamWorkerLaunchArgs({
+        existingRaw: '-a on-request --ask-for-approval=on-request -s workspace-write --sandbox=workspace-write',
+      }),
+      ['--ask-for-approval', 'on-request', '--sandbox', 'workspace-write'],
+    );
+    assert.equal(parseTeamWorkerLaunchArgs(['-a', ' on-request ']).approvalValue, ' on-request ');
+    assert.throws(
+      () => resolveTeamWorkerLaunchArgs({ existingRaw: '-a " on-request " --ask-for-approval=on-request' }),
+      /conflicting duplicate approval policy/,
+    );
+    assert.throws(
+      () => resolveTeamWorkerLaunchArgs({ existingRaw: '-s workspace-write --sandbox danger-full-access' }),
+      /conflicting duplicate sandbox policy/,
+    );
+  });
+
+  it('rejects explicit bypass plus a direct policy but suppresses inherited bypass for authoritative direct policy', () => {
+    assert.throws(
+      () => resolveTeamWorkerLaunchArgs({
+        existingRaw: '--dangerously-bypass-approvals-and-sandbox -a on-request',
+      }),
+      /Invalid OMX_TEAM_WORKER_LAUNCH_ARGS: bypass cannot be combined with direct approval or sandbox policy/,
+    );
+    assert.deepEqual(
+      resolveTeamWorkerLaunchArgs({
+        existingRaw: '-s workspace-write --no-alt-screen',
+        inheritedArgs: [
+          '--madmax',
+          '-c', 'model_provider="leader"',
+          '-c', 'model_reasoning_effort="high"',
+          '--model', 'leader-model',
+        ],
+      }),
+      [
+        '--no-alt-screen',
+        '--sandbox', 'workspace-write',
+        '-c', 'model_provider="leader"',
+        '-c', 'model_reasoning_effort="high"',
+        '--model', 'leader-model',
+      ],
+    );
+  });
+
+  it('keeps bypass-only input canonical and exposes direct policy metadata', () => {
+    const parsed = parseTeamWorkerLaunchArgs(['--madmax']);
+    assert.equal(parsed.policyKind, 'bypass');
+    assert.deepEqual(
+      resolveTeamWorkerLaunchArgs({ existingRaw: '--madmax --dangerously-bypass-approvals-and-sandbox' }),
+      ['--dangerously-bypass-approvals-and-sandbox'],
+    );
   });
 });

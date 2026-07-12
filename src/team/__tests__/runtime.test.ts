@@ -566,6 +566,102 @@ describe('runtime', () => {
     assert.deepEqual(args, ['--no-alt-screen', '--model', expectedLowComplexityModel()]);
   });
 
+  it('keeps an explicit direct policy authoritative while preserving inherited model and role reasoning', () => {
+    const args = resolveWorkerLaunchArgsFromEnv(
+      {
+        OMX_TEAM_WORKER_LAUNCH_ARGS: '--sandbox=workspace-write',
+        [TEAM_WORKER_INHERITED_MODEL_ENV]: 'leader-model',
+      },
+      'executor',
+      undefined,
+      'medium',
+      'codex',
+    );
+    assert.deepEqual(args, [
+      '--sandbox', 'workspace-write',
+      '-c', 'model_reasoning_effort="medium"',
+      '--model', 'leader-model',
+    ]);
+
+  });
+
+  it('rejects explicit mixed worker policy before initial team state or workers are created', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-runtime-explicit-policy-'));
+    const previousLaunchArgs = process.env.OMX_TEAM_WORKER_LAUNCH_ARGS;
+    process.env.OMX_TEAM_WORKER_LAUNCH_ARGS = '--dangerously-bypass-approvals-and-sandbox -a on-request';
+    try {
+      await assert.rejects(
+        () => startTeam('explicit-policy', 'task', 'executor', 1, [{ subject: 's', description: 'd' }], cwd),
+        /Invalid OMX_TEAM_WORKER_LAUNCH_ARGS: bypass cannot be combined with direct approval or sandbox policy/,
+      );
+      assert.equal(existsSync(join(cwd, '.omx', 'state', 'team', 'explicit-policy')), false);
+    } finally {
+      if (typeof previousLaunchArgs === 'string') process.env.OMX_TEAM_WORKER_LAUNCH_ARGS = previousLaunchArgs;
+      else delete process.env.OMX_TEAM_WORKER_LAUNCH_ARGS;
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('startTeam launches executor workers with an authoritative direct policy and no bypass', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'omx-runtime-direct-policy-start-'));
+    const binDir = join(cwd, 'bin');
+    const capturePath = join(cwd, 'worker-argv.json');
+    const fakeCodexPath = join(binDir, 'codex');
+    let runtime: TeamRuntime | null = null;
+    await mkdir(binDir, { recursive: true });
+    await writeFakePromptWorkerBinary(
+      fakeCodexPath,
+      `fs.writeFileSync(process.env.OMX_POLICY_ARGV_CAPTURE, JSON.stringify(process.argv.slice(2)));
+process.stdin.resume();
+setTimeout(() => process.exit(0), 5000);
+process.on('SIGTERM', () => process.exit(0));`,
+    );
+
+    try {
+      await withIsolatedDefaultModelEnvAsync(async () => {
+        await withPromptModeCodexEnv(binDir, {
+          OMX_BYPASS_DEFAULT_SYSTEM_PROMPT: '0',
+          OMX_POLICY_ARGV_CAPTURE: capturePath,
+          OMX_TEAM_WORKER_LAUNCH_ARGS: '--sandbox=workspace-write',
+        }, async () => {
+          const previousArgv = process.argv;
+          process.argv = [
+            ...previousArgv.filter((arg) => arg !== '--dangerously-bypass-approvals-and-sandbox' && arg !== '--madmax'),
+            '--madmax',
+          ];
+          try {
+            runtime = await withoutTeamWorkerEnv(() =>
+              startTeam(
+                'direct-policy-start',
+                'launch executor with a direct sandbox policy',
+                'executor',
+                1,
+                [{ subject: 's', description: 'd', owner: 'worker-1' }],
+                cwd,
+              ));
+          } finally {
+            process.argv = previousArgv;
+          }
+        });
+      });
+
+      const workerArgs = JSON.parse(await waitForFileText(capturePath, (content) => content.length > 0)) as string[];
+      assert.deepEqual(workerArgs, [
+        '--sandbox', 'workspace-write',
+        '-c', 'model_reasoning_effort="medium"',
+        '--model', 'gpt-5.6-sol',
+      ]);
+      const startedRuntime = runtime as TeamRuntime | null;
+      assert.ok(startedRuntime);
+      await shutdownTeam(startedRuntime.teamName, cwd, { force: true });
+      runtime = null;
+    } finally {
+      const activeRuntime = runtime as TeamRuntime | null;
+      if (activeRuntime) await shutdownTeam(activeRuntime.teamName, cwd, { force: true }).catch(() => {});
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('resolveWorkerLaunchArgsFromEnv reads low-complexity model from config when present', async () => {
     // Intentional legacy model fixture: verifies explicit low-complexity config survives worker launch resolution.
     await withIsolatedDefaultModelEnvAsync(async () => {

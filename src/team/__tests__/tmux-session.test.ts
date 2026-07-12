@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
@@ -2510,6 +2511,200 @@ describe('team worker launch mode helpers', () => {
       assert.deepEqual(spec.args, ['--model', 'gpt-5.6-luna']);
     } finally {
       if (typeof prevBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = prevBypass;
+      else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    }
+  });
+
+  it('suppresses ambient madmax and role-default bypass for direct Codex policy', () => {
+    const previousArgv = process.argv;
+    const previousBypass = process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    process.argv = [...previousArgv, '--madmax'];
+    process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = '0';
+    try {
+      const spec = buildWorkerProcessLaunchSpec(
+        'policy-team',
+        1,
+        ['--ask-for-approval', 'on-request'],
+        '/tmp/workspace',
+        {},
+        'codex',
+        undefined,
+        'executor',
+      );
+      assert.deepEqual(spec.args, ['--ask-for-approval', 'on-request']);
+    } finally {
+      process.argv = previousArgv;
+      if (typeof previousBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = previousBypass;
+      else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    }
+  });
+
+  it('preserves no-policy Codex bypass defaults exactly once for execution, absent, and unknown roles', () => {
+    const previousArgv = process.argv;
+    const previousBypass = process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    process.argv = previousArgv.filter((arg) => arg !== '--dangerously-bypass-approvals-and-sandbox' && arg !== '--madmax');
+    process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = '0';
+    try {
+
+      for (const role of ['executor', undefined, 'unknown-role']) {
+        const spec = buildWorkerProcessLaunchSpec('policy-team', 1, [], '/tmp/workspace', {}, 'codex', undefined, role);
+        assert.equal(spec.args.filter((arg) => arg === '--dangerously-bypass-approvals-and-sandbox').length, 1, String(role));
+      }
+      const readOnlySpec = buildWorkerProcessLaunchSpec('policy-team', 1, [], '/tmp/workspace', {}, 'codex', undefined, 'explore');
+      assert.equal(readOnlySpec.args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
+      const bypassOnlySpec = buildWorkerProcessLaunchSpec('policy-team', 1, ['--madmax'], '/tmp/workspace', {}, 'codex', undefined, 'executor');
+      assert.deepEqual(bypassOnlySpec.args, ['--dangerously-bypass-approvals-and-sandbox']);
+    } finally {
+      process.argv = previousArgv;
+      if (typeof previousBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = previousBypass;
+      else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    }
+  });
+
+  it('fails closed when a mixed final Codex policy reaches the platform boundary', () => {
+    const previousBypass = process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = '0';
+    try {
+      assert.throws(
+        () => buildWorkerProcessLaunchSpec(
+          'policy-team',
+          1,
+          ['--dangerously-bypass-approvals-and-sandbox', '--sandbox', 'workspace-write'],
+          '/tmp/workspace',
+          {},
+          'codex',
+          undefined,
+          'executor',
+        ),
+        /internal_mixed_codex_worker_policy_argv/,
+      );
+    } finally {
+      if (typeof previousBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = previousBypass;
+      else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    }
+  });
+
+  it('keeps direct policy argv identical in direct-spawn and startup-script transports', async () => {
+    const stateRoot = await mkdtemp(join(tmpdir(), 'omx-worker-policy-script-'));
+    const fakeBin = join(stateRoot, 'bin');
+    const capturePath = join(stateRoot, 'worker-argv.txt');
+    const previousBypass = process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    const previousPath = process.env.PATH;
+    process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = '0';
+    try {
+      await mkdir(fakeBin, { recursive: true });
+      await writeFile(
+        join(fakeBin, 'codex'),
+        `#!/bin/sh
+printf '%s\\n' "$@" > '${capturePath}'
+`,
+      );
+      await chmod(join(fakeBin, 'codex'), 0o755);
+      process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+
+      const launchArgs = ['--sandbox', 'workspace-write'];
+      const spec = buildWorkerProcessLaunchSpec('policy-team', 1, launchArgs, stateRoot, {}, 'codex', undefined, 'executor');
+      const scriptCommand = writeWorkerStartupScriptCommand(
+        'policy-team',
+        1,
+        launchArgs,
+        stateRoot,
+        { OMX_TEAM_STATE_ROOT: stateRoot },
+        'codex',
+        undefined,
+        'executor',
+      );
+      const scriptPath = join(stateRoot, 'team', 'policy-team', 'runtime', 'worker-1-startup.sh');
+      const script = await readFile(scriptPath, 'utf-8');
+      const execution = spawnSync('/bin/sh', [scriptPath], { encoding: 'utf-8' });
+
+      assert.deepEqual(spec.args, launchArgs);
+      assert.match(scriptCommand ?? '', /worker-1-startup\.sh/);
+      assert.equal(execution.status, 0, execution.stderr);
+      assert.deepEqual((await readFile(capturePath, 'utf-8')).trim().split('\n'), spec.args);
+      assert.doesNotMatch(script, /dangerously-bypass-approvals-and-sandbox/);
+    } finally {
+      if (typeof previousBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = previousBypass;
+      else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
+      await rm(stateRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves direct-policy argv through the native Windows PowerShell launcher wrapper', async () => {
+    const fakeBin = await mkdtemp(join(tmpdir(), 'omx-worker-policy-win32-'));
+    const previousPath = process.env.PATH;
+    const previousPathext = process.env.PATHEXT;
+    const previousBypass = process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    const previousMsystem = process.env.MSYSTEM;
+    const previousOstype = process.env.OSTYPE;
+    const previousWsl = process.env.WSL_DISTRO_NAME;
+    const previousWslInterop = process.env.WSL_INTEROP;
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    try {
+      const codexPs1Path = join(fakeBin, 'codex.ps1');
+      const powershellExePath = join(fakeBin, 'powershell.exe');
+      await writeFile(codexPs1Path, '');
+      await writeFile(powershellExePath, '');
+      process.env.PATH = fakeBin;
+      process.env.PATHEXT = '.EXE;.PS1';
+      process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = '0';
+      delete process.env.MSYSTEM;
+      delete process.env.OSTYPE;
+      delete process.env.WSL_DISTRO_NAME;
+      delete process.env.WSL_INTEROP;
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+
+      const windowsSpec = buildWorkerProcessLaunchSpec(
+        'policy-team',
+        1,
+        ['--ask-for-approval', 'on-request'],
+        'C:\\workspace',
+        {},
+        'codex',
+        undefined,
+        'executor',
+      );
+      assert.equal(windowsSpec.command, powershellExePath);
+      assert.deepEqual(windowsSpec.args.slice(0, 6), [
+        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', codexPs1Path,
+      ]);
+      assert.deepEqual(windowsSpec.args.slice(6), ['--ask-for-approval', 'on-request']);
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+      if (typeof previousPath === 'string') process.env.PATH = previousPath;
+      else delete process.env.PATH;
+      if (typeof previousPathext === 'string') process.env.PATHEXT = previousPathext;
+      else delete process.env.PATHEXT;
+      if (typeof previousBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = previousBypass;
+      else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+      if (typeof previousMsystem === 'string') process.env.MSYSTEM = previousMsystem;
+      else delete process.env.MSYSTEM;
+      if (typeof previousOstype === 'string') process.env.OSTYPE = previousOstype;
+      else delete process.env.OSTYPE;
+      if (typeof previousWsl === 'string') process.env.WSL_DISTRO_NAME = previousWsl;
+      else delete process.env.WSL_DISTRO_NAME;
+      if (typeof previousWslInterop === 'string') process.env.WSL_INTEROP = previousWslInterop;
+      else delete process.env.WSL_INTEROP;
+      await rm(fakeBin, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves Claude and Gemini permission translation unchanged for direct Codex policy tokens', () => {
+    const previousBypass = process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
+    process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = '0';
+    try {
+      const claudeSpec = buildWorkerProcessLaunchSpec(
+        'policy-team', 1, ['--sandbox', 'workspace-write'], '/tmp/workspace', {}, 'claude', undefined, 'executor',
+      );
+      const geminiSpec = buildWorkerProcessLaunchSpec(
+        'policy-team', 1, ['--sandbox', 'workspace-write'], '/tmp/workspace', {}, 'gemini', 'Read worker inbox', 'executor',
+      );
+      assert.deepEqual(claudeSpec.args, ['--dangerously-skip-permissions']);
+      assert.deepEqual(geminiSpec.args, ['--approval-mode', 'yolo', '-i', 'Read worker inbox']);
+    } finally {
+      if (typeof previousBypass === 'string') process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT = previousBypass;
       else delete process.env.OMX_BYPASS_DEFAULT_SYSTEM_PROMPT;
     }
   });

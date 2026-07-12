@@ -291,6 +291,14 @@ export async function scaleUp(
     const launchEnv = codexHomeOverride
       ? { ...env, CODEX_HOME: codexHomeOverride }
       : env;
+    try {
+      resolveTeamWorkerLaunchArgs({ existingRaw: launchEnv.OMX_TEAM_WORKER_LAUNCH_ARGS });
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
     const sessionName = config.tmux_session;
     const manifest = await readTeamManifestV2(sanitized, leaderCwd);
     const dispatchPolicy = normalizeTeamPolicy(manifest?.policy, {

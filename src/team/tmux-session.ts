@@ -22,7 +22,11 @@ import {
   paneLooksReady as sharedPaneLooksReady,
 } from '../scripts/tmux-hook-engine.js';
 import { readActiveProviderEnvOverrides } from '../config/models.js';
-import { extractModelProviderOverrideValue } from './model-contract.js';
+import {
+  classifyTeamWorkerLaunchPolicy,
+  extractModelProviderOverrideValue,
+} from './model-contract.js';
+
 import { sleep, sleepSync } from '../utils/sleep.js';
 import {
   buildPlatformCommandSpec,
@@ -1153,16 +1157,22 @@ function appendTeamWorkerMcpDisableOverrides(args: string[], env: NodeJS.Process
 }
 
 function resolveWorkerLaunchArgs(extraArgs: string[] = [], cwd: string = process.cwd(), env: NodeJS.ProcessEnv = process.env): string[] {
-  const merged = [...extraArgs];
-  const wantsBypass = process.argv.includes(CODEX_BYPASS_FLAG) || process.argv.includes(MADMAX_FLAG);
-  if (wantsBypass && !merged.includes(CODEX_BYPASS_FLAG)) {
-    merged.push(CODEX_BYPASS_FLAG);
+  let merged = [...extraArgs];
+  const policy = classifyTeamWorkerLaunchPolicy(merged);
+  const ambientWantsBypass = process.argv.includes(CODEX_BYPASS_FLAG) || process.argv.includes(MADMAX_FLAG);
+  if (policy === 'none' || policy === 'bypass') {
+    const wantsBypass = ambientWantsBypass || policy === 'bypass';
+    if (wantsBypass) {
+      merged = merged.filter((arg) => arg !== CODEX_BYPASS_FLAG && arg !== MADMAX_FLAG);
+      merged.push(CODEX_BYPASS_FLAG);
+    }
   }
   if (shouldBypassDefaultSystemPrompt(env) && !hasModelInstructionsOverride(merged)) {
     merged.push(CONFIG_FLAG, buildModelInstructionsOverride(cwd, env));
   }
   return merged;
 }
+
 
 export function buildWorkerStartupCommand(
   teamName: string,
@@ -1387,11 +1397,17 @@ function buildWorkerProcessLaunchSpecForMode(
   const fullLaunchArgs = resolveWorkerLaunchArgs(launchArgs, cwd, effectiveEnv);
   const workerCli = workerCliOverride ?? resolveTeamWorkerCli(fullLaunchArgs, effectiveEnv);
   const cliLaunchArgs = translateWorkerLaunchArgsForCli(workerCli, fullLaunchArgs, initialPrompt, workerRole);
+  const launchPolicy = workerCli === 'codex'
+    ? classifyTeamWorkerLaunchPolicy(cliLaunchArgs)
+    : 'none';
   const effectiveCliLaunchArgs = workerCli === 'codex'
     && shouldGrantExecutionBypassForRole(workerRole)
-    && !cliLaunchArgs.includes(CODEX_BYPASS_FLAG)
+    && launchPolicy === 'none'
     ? [...cliLaunchArgs, CODEX_BYPASS_FLAG]
     : cliLaunchArgs;
+  if (workerCli === 'codex' && classifyTeamWorkerLaunchPolicy(effectiveCliLaunchArgs) === 'mixed-policy') {
+    throw new Error('internal_mixed_codex_worker_policy_argv');
+  }
   const workerCodexHomeOverride = typeof effectiveEnv.CODEX_HOME === 'string'
     ? effectiveEnv.CODEX_HOME.trim()
     : undefined;
